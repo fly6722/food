@@ -299,20 +299,23 @@
   <dialog id="checkout-dialog" aria-labelledby="checkout-title">
     <div class="dialog-head"><h3 id="checkout-title">填寫訂購資料</h3><button class="close-dialog" id="close-dialog" type="button" aria-label="關閉"><svg viewBox="0 0 20 20" fill="none"><path d="m5 5 10 10M15 5 5 15" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div>
     <form class="checkout-form" id="checkout-form">
-      <p class="form-intro">請留下聯絡方式與取餐資訊，我們會依訂單內容為您準備餐點。</p>
+      <p class="form-intro">請留下聯絡方式與取餐資訊，訂單確認信會寄到你填寫的電子郵件。</p>
       <div class="field-grid">
         <div class="delivery-choice"><label class="choice"><input type="radio" name="method" value="自取" checked> 門市自取</label><label class="choice"><input type="radio" name="method" value="外送"> 外送需求</label></div>
         <div class="field"><label for="customer-name">訂購人姓名</label><input id="customer-name" name="customerName" required autocomplete="name" placeholder="請輸入姓名"></div>
+        <div class="field"><label for="customer-email">電子郵件</label><input id="customer-email" name="email" type="email" required autocomplete="email" placeholder="name@example.com"></div>
         <div class="field"><label for="customer-phone">聯絡電話</label><input id="customer-phone" name="phone" required type="tel" autocomplete="tel" placeholder="09xx-xxx-xxx"></div>
         <div class="field"><label for="pickup-time">希望取餐時間</label><select id="pickup-time" name="pickupTime" required><option value="">請選擇時間</option><option>11:00 – 11:30</option><option>11:30 – 12:00</option><option>12:00 – 12:30</option><option>12:30 – 13:00</option><option>17:00 – 17:30</option><option>17:30 – 18:00</option><option>18:00 – 18:30</option></select></div>
         <div class="field"><label for="payment">付款方式</label><select id="payment" name="payment" required><option value="">請選擇</option><option>取餐時付款</option><option>現金</option></select></div>
         <div class="field full" id="address-field" hidden><label for="address">外送地址</label><input id="address" name="address" autocomplete="street-address" placeholder="請輸入完整地址"></div>
         <div class="field full"><label for="notes">備註（選填）</label><textarea id="notes" name="notes" placeholder="餐點需求或其他備註"></textarea></div>
       </div>
+      <input id="order-payload" name="payload" type="hidden">
       <div class="form-total"><span>訂單金額</span><strong id="dialog-total">NT$ 0</strong></div>
-      <button class="submit-order" type="submit">確認送出訂單</button>
+      <button class="submit-order" id="submit-order" type="submit">確認送出訂單</button>
     </form>
   </dialog>
+  <iframe id="order-submit-frame" name="order-submit-frame" title="訂單寄送結果" hidden></iframe>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
@@ -331,6 +334,12 @@
     const grid = document.querySelector('#product-grid');
     const cartItems = document.querySelector('#cart-items');
     const toast = document.querySelector('#toast');
+    // Paste the deployed Google Apps Script Web App URL ending in /exec here.
+    const ORDER_WEB_APP_URL = '';
+    const orderFrame = document.querySelector('#order-submit-frame');
+    const orderForm = document.querySelector('#checkout-form');
+    const orderSubmitButton = document.querySelector('#submit-order');
+    let pendingOrderRequest = null;
     let toastTimer;
 
     function renderProducts() {
@@ -416,19 +425,65 @@
       document.querySelector('#address-field').hidden = !delivery;
       document.querySelector('#address').required = delivery;
     }));
-    document.querySelector('#checkout-form').addEventListener('submit', event => {
+    orderForm.addEventListener('submit', event => {
       event.preventDefault();
-      const data = new FormData(event.currentTarget);
-      const name = data.get('customerName').trim();
+      if (!ORDER_WEB_APP_URL) {
+        showToast('訂單郵件服務尚未設定，請稍後再試。');
+        return;
+      }
+      if (pendingOrderRequest) return;
+
+      const data = new FormData(orderForm);
       const { count, amount } = totals();
       if (!count) return;
-      const method = data.get('method');
+      const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const payload = {
+        requestId,
+        customerName: String(data.get('customerName') || '').trim(),
+        email: String(data.get('email') || '').trim(),
+        phone: String(data.get('phone') || '').trim(),
+        method: data.get('method'),
+        pickupTime: data.get('pickupTime'),
+        payment: data.get('payment'),
+        address: String(data.get('address') || '').trim(),
+        notes: String(data.get('notes') || '').trim(),
+        items: [...cart.entries()].map(([id, quantity]) => ({ id, quantity })),
+        amount,
+      };
+      document.querySelector('#order-payload').value = JSON.stringify(payload);
+      orderForm.action = ORDER_WEB_APP_URL;
+      orderForm.target = 'order-submit-frame';
+      pendingOrderRequest = { requestId, customerName: payload.customerName, amount };
+      orderSubmitButton.disabled = true;
+      orderSubmitButton.textContent = '訂單寄送中…';
+      HTMLFormElement.prototype.submit.call(orderForm);
+      window.setTimeout(() => {
+        if (!pendingOrderRequest || pendingOrderRequest.requestId !== requestId) return;
+        orderSubmitButton.textContent = '寄送結果確認中…';
+        showToast('尚未收到寄送結果，請勿重複送出；若久候未完成，請聯絡店家。');
+      }, 20000);
+    });
+
+    window.addEventListener('message', event => {
+      if (event.source !== orderFrame.contentWindow || !pendingOrderRequest) return;
+      const result = event.data;
+      if (!result || result.type !== 'bento-order-result' || result.requestId !== pendingOrderRequest.requestId) return;
+
+      const submittedOrder = pendingOrderRequest;
+      pendingOrderRequest = null;
+      orderSubmitButton.disabled = false;
+      orderSubmitButton.textContent = '確認送出訂單';
+      if (!result.ok) {
+        showToast(result.message || '訂單郵件寄送失敗，請稍後再試。');
+        return;
+      }
+
       dialog.close();
-      event.currentTarget.reset();
+      orderForm.reset();
       document.querySelector('#address-field').hidden = true;
       cart.clear();
       renderCart();
-      showToast(`謝謝 ${name}！訂購資料已送出，餐點金額 ${money(amount)}。`);
+      showToast(`謝謝 ${submittedOrder.customerName}！訂單確認信已寄出，金額 ${money(submittedOrder.amount)}。`);
     });
 
     renderProducts();
@@ -436,6 +491,7 @@
   </script>
 </body>
 </html>
+
 
 
 
